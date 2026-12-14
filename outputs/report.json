@@ -1,12 +1,126 @@
 {
   "source": {
-    "pcap": "data/training2.pcap",
-    "packets": 93,
-    "generator": "учебный генератор ноутбука курса (struct, TEST-NET, *.test)",
-    "process_data": "демо-набор курса (аналог вывода Volatility pslist/netscan)",
-    "pyshark_used": true
+    "provided_dump": {
+      "file": "data/dhcp_provided.pcapng",
+      "packets": 4,
+      "pyshark_used": true,
+      "events": [
+        {
+          "frame": 1,
+          "time": "2004-12-05T22:16:24.317453",
+          "src_ip": "0.0.0.0",
+          "dst_ip": "255.255.255.255",
+          "sport": 68,
+          "dport": 67,
+          "message": "Discover",
+          "xid": "0x00003d1d",
+          "client_mac": "00:0b:82:01:fc:42",
+          "yiaddr": "0.0.0.0",
+          "server_id": "",
+          "lease_s": "",
+          "requested_ip": "0.0.0.0",
+          "mask": "",
+          "renewal_s": "",
+          "rebind_s": ""
+        },
+        {
+          "frame": 2,
+          "time": "2004-12-05T22:16:24.317748",
+          "src_ip": "192.168.0.1",
+          "dst_ip": "192.168.0.10",
+          "sport": 67,
+          "dport": 68,
+          "message": "Offer",
+          "xid": "0x00003d1d",
+          "client_mac": "00:0b:82:01:fc:42",
+          "yiaddr": "192.168.0.10",
+          "server_id": "192.168.0.1",
+          "lease_s": "3600",
+          "requested_ip": "",
+          "mask": "255.255.255.0",
+          "renewal_s": "1800",
+          "rebind_s": "3150"
+        },
+        {
+          "frame": 3,
+          "time": "2004-12-05T22:16:24.387484",
+          "src_ip": "0.0.0.0",
+          "dst_ip": "255.255.255.255",
+          "sport": 68,
+          "dport": 67,
+          "message": "Request",
+          "xid": "0x00003d1e",
+          "client_mac": "00:0b:82:01:fc:42",
+          "yiaddr": "0.0.0.0",
+          "server_id": "192.168.0.1",
+          "lease_s": "",
+          "requested_ip": "192.168.0.10",
+          "mask": "",
+          "renewal_s": "",
+          "rebind_s": ""
+        },
+        {
+          "frame": 4,
+          "time": "2004-12-05T22:16:24.387798",
+          "src_ip": "192.168.0.1",
+          "dst_ip": "192.168.0.10",
+          "sport": 67,
+          "dport": 68,
+          "message": "ACK",
+          "xid": "0x00003d1e",
+          "client_mac": "00:0b:82:01:fc:42",
+          "yiaddr": "192.168.0.10",
+          "server_id": "192.168.0.1",
+          "lease_s": "3600",
+          "requested_ip": "",
+          "mask": "255.255.255.0",
+          "renewal_s": "1800",
+          "rebind_s": "3150"
+        }
+      ],
+      "transactions": [
+        {
+          "xid": "0x00003d1d",
+          "messages": "Discover -> Offer",
+          "client_mac": "00:0b:82:01:fc:42",
+          "offered_ip": "192.168.0.10",
+          "server_id": "192.168.0.1",
+          "lease_s": "3600",
+          "t_first": "2004-12-05T22:16:24.317453",
+          "t_last": "2004-12-05T22:16:24.317748",
+          "response_ms": 0.29500000000000004
+        },
+        {
+          "xid": "0x00003d1e",
+          "messages": "Request -> ACK",
+          "client_mac": "00:0b:82:01:fc:42",
+          "offered_ip": "192.168.0.10",
+          "server_id": "192.168.0.1",
+          "lease_s": "3600",
+          "t_first": "2004-12-05T22:16:24.387484",
+          "t_last": "2004-12-05T22:16:24.387798",
+          "response_ms": 0.314
+        }
+      ],
+      "unique_ips": [
+        "0.0.0.0",
+        "192.168.0.1",
+        "192.168.0.10",
+        "255.255.255.255"
+      ],
+      "unique_macs": [
+        "00:0b:82:01:fc:42"
+      ]
+    },
+    "training_pcap": {
+      "pcap": "data/training2.pcap",
+      "packets": 93,
+      "generator": "учебный генератор ноутбука курса (struct, TEST-NET, *.test)",
+      "pyshark_used": true
+    },
+    "process_data": "демо-набор курса (аналог вывода Volatility pslist/netscan)"
   },
-  "method": "pyshark/tshark + pandas; запасной путь — мини-парсер pcap на чистом Python",
+  "method": "pyshark/tshark + pandas; запасной путь — мини-парсер pcap/pcapng на чистом Python",
   "artifacts": {
     "processes_suspicious": [
       {
@@ -127,6 +241,6 @@
       "start-process"
     ]
   },
-  "conclusions": "Хост 10.0.0.15 регулярно (каждые ~3 секунды пачкой) слал DGA-подобные поддомены на cdn-sync.test — похоже на C2/beaconing. По HTTP скачаны stage2.ps1 (обфусцированный PowerShell) и module.dll (сигнатура MZ = PE). Из-под веб-сервера запущены sh/nc, есть процесс из /tmp/.x (мнимое имя kworker) с внешним соединением на нестандартный порт 8080 — цепочка веб-эксплуатация -> загрузка staged-полезной нагрузки -> C2.",
-  "recommendations": "Заблокировать домен cdn-sync.test и IP 203.0.113.50, 198.51.100.23; сохранить извлечённые образцы с SHA-256 для песочницы; проверить веб-сервер apache2 на вектор эксплуатации; включить детальное логирование DNS для хоста 10.0.0.15."
+  "conclusions": "ПРЕДОСТАВЛЕННЫЙ ДАМП (dhcp_provided.pcapng): корректный полный обмен DORA — Discover/Offer/Request/ACK, клиент MAC 00:0b:82:01:fc:42 получил адрес 192.168.0.10 от сервера 192.168.0.1, аренда 3600 с, транзакции связаны по XID (0x3d1d, 0x3d1e), отклики сервера ~0.3 мс. Аномалий нет. Примечание: клиент просил параметры mask/router/DNS/NTP (param request list 1,3,6,42), но сервер DNS-сервер (опция 6) и маршрутизатор (опция 3) не выдал — DNS-запросов в дампе нет, поэтому по этому дампу артефакт «DNS-запросы» пуст; он показан на учебном pcap. УЧЕБНЫЙ ДАМП (training2.pcap): хост 10.0.0.15 регулярно (пачкой каждые ~3 секунды) слал DGA-подобные поддомены на cdn-sync.test — похоже на C2/beaconing. По HTTP скачаны stage2.ps1 (обфусцированный PowerShell) и module.dll (сигнатура MZ). Из-под веб-сервера запущены sh/nc, есть процесс из /tmp/.x (мнимое имя kworker) с внешним соединением на нестандартный порт 8080 — цепочка веб-эксплуатация -> загрузка staged-полезной нагрузки -> C2.",
+  "recommendations": "Предоставленный дамп: ничего блокировать не требуется, обмен штатный; зафиксировать соответствие MAC<->IP<->сервер как базу для будущих сравнений (DHCP fingerprinting). Учебный дамп: заблокировать домен cdn-sync.test и IP 203.0.113.50, 198.51.100.23; сохранить извлечённые образцы с SHA-256 для песочницы; проверить веб-сервер apache2 на вектор эксплуатации; включить детальное логирование DNS для хоста 10.0.0.15."
 }

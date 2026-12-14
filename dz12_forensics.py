@@ -4,13 +4,17 @@
 ДЗ (лабораторная работа): анализ сетевого дампа — форензика.
 Автор: Гаврюсев Сергей Юрьевич
 
-Запускается сверху вниз: генерирует учебный pcap, извлекает артефакты
-(DNS-запросы, IP-адреса, TCP-сессии, файлы в HTTP), строит графики и
-сохраняет результаты в csv/json/png.
+Запускается сверху вниз: разбирает ПРЕДОСТАВЛЕННЫЙ дамп data/dhcp_provided.pcapng
+(DHCP/DORA-обмен: события, транзакции, IP/MAC), затем учебный pcap (DNS-запросы,
+TCP-сессии, файлы в HTTP), строит графики и логи и сохраняет результаты в
+csv/json/png.
 
-Данные — учебные: сеть TEST-NET (203.0.113/24, 198.51.100/24), домены *.test.
-Процессы и соединения — демо-набор учебного курса (Volatility по своим дампам
-запускается на своей машине; здесь — путь pyshark/TShark).
+Предоставленный дамп — реальный (реальный DHCP-обмен, 2004 г., DNS-запросов в нём
+нет — это зафиксировано в выводах). Учебный дамп — генерируется скриптом
+(TEST-NET 203.0.113/198.51.100/192.0.2, домены *.test) и нужен для артефактов,
+которых в DHCP-дампе нет: DNS/beaconing/DGA и файлов в открытом HTTP.
+Процессы/соединения — демо-набор учебного курса (аналог вывода Volatility
+pslist/netscan; дампа памяти в задании нет, путь здесь — pyshark/TShark).
 """
 import asyncio
 import base64
@@ -25,6 +29,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 from collections import Counter
 
 import matplotlib
@@ -72,8 +77,176 @@ print("TShark:", HAVE_TSHARK, "| PyShark:", HAVE_PYSHARK)
 
 
 # ============================================================
-# Этап 1. Загрузка данных: генератор учебного дампа
+# Этап 1. Загрузка данных: предоставленный дамп (data/dhcp_provided.pcapng)
 # ============================================================
+PROVIDED = os.path.join(DATA, "dhcp_provided.pcapng")
+DHCP_TYPES = {1: "Discover", 2: "Offer", 3: "Request", 4: "Decline",
+              5: "ACK", 6: "NAK", 7: "Release", 8: "Inform"}
+
+
+def read_pcapng(path):
+    """Мини-парсер pcapng (запасной путь, если PyShark/TShark недоступен).
+    Читает Enhanced Packet Block; little-endian, масштаб времени — мкс."""
+    data = open(path, "rb").read()
+    off = 0
+    res = []
+    while off + 12 <= len(data):
+        btype, blen = struct.unpack("<II", data[off:off + 8])
+        if data[off:off + 4] == b"\x0a\x0d\x0d\x0a":  # SHB: проверка порядка байт
+            if data[off + 8:off + 12] != b"\x4d\x3c\xb2\xa1":
+                raise RuntimeError("pcapng с big-endian byte-order не поддерживается")
+        elif btype == 6:  # Enhanced Packet Block
+            _, ts_hi, ts_lo, cap_len, _ = struct.unpack("<IIIII", data[off + 8:off + 28])
+            res.append((ts_hi << 32 | ts_lo, data[off + 28:off + 28 + cap_len]))
+        off += blen
+    return res
+
+
+def parse_dhcp_payload(payload):
+    """Разбор BOOTP/DHCP из payload UDP по RFC 2131 (минимум для артефактов)."""
+    xid = payload[4:8].hex()
+    chaddr = ":".join(f"{b:02x}" for b in payload[28:34])
+    opts = {}
+    i = payload.find(b"\x63\x82\x53\x63")  # magic cookie DHCP
+    if i >= 0:
+        i += 4
+        while i < len(payload):
+            code = payload[i]
+            if code == 255:
+                break
+            if code == 0:
+                i += 1
+                continue
+            ln = payload[i + 1]
+            opts[code] = payload[i + 2:i + 2 + ln]
+            i += 2 + ln
+
+    def ipv4(code):
+        v = opts.get(code)
+        return socket.inet_ntoa(v) if v and len(v) == 4 else ""
+
+    return {"message": DHCP_TYPES.get(opts.get(53, 0), str(opts.get(53, 0))), "xid": "0x" + xid,
+            "client_mac": chaddr, "yiaddr": socket.inet_ntoa(payload[32:36]),
+            "server_id": ipv4(54), "lease_s": int.from_bytes(opts.get(51, b"\x00"), "big") if 51 in opts else "",
+            "requested_ip": ipv4(50), "mask": ipv4(1),
+            "renewal_s": int.from_bytes(opts[58], "big") if 58 in opts else "",
+            "rebind_s": int.from_bytes(opts[59], "big") if 59 in opts else ""}
+
+
+def dhcp_from_provided_pyshark(path):
+    """Основной путь — PyShark (обёртка TShark), в отдельном потоке с новым loop."""
+    rows = []
+    cap = pyshark.FileCapture(path, keep_packets=False)
+
+    def g(layer, attr):
+        try:
+            return getattr(layer, attr)
+        except AttributeError:
+            return ""
+
+    for p in cap:  # без break: иначе процесс TShark не закроется корректно
+        if "DHCP" not in p:
+            continue
+        d = p.dhcp
+        rows.append({"frame": int(p.frame_info.number), "time": p.sniff_time,
+                     "src_ip": p.ip.src, "dst_ip": p.ip.dst,
+                     "sport": int(p.udp.srcport), "dport": int(p.udp.dstport),
+                     "message": DHCP_TYPES.get(int(d.option_dhcp), str(d.option_dhcp)),
+                     "xid": d.id, "client_mac": d.hw_mac_addr, "yiaddr": g(d, "ip_your"),
+                     "server_id": g(d, "option_dhcp_server_id"),
+                     "lease_s": g(d, "option_ip_address_lease_time"),
+                     "requested_ip": g(d, "option_requested_ip_address"), "mask": g(d, "option_subnet_mask"),
+                     "renewal_s": g(d, "option_renewal_time_value"),
+                     "rebind_s": g(d, "option_rebinding_time_value")})
+    cap.close()
+    return pd.DataFrame(rows)
+
+
+def dhcp_from_provided_pure(path):
+    """Запасной путь без TShark: свой разбор pcapng/eth/ip/udp/dhcp (struct)."""
+    from datetime import datetime, timezone
+    rows = []
+    for ts_us, pkt in read_pcapng(path):
+        if pkt[12:14] != b"\x08\x00":
+            continue
+        ip = pkt[14:]
+        ihl = (ip[0] & 15) * 4
+        if ip[9] != 17:  # только UDP
+            continue
+        l4 = ip[ihl:]
+        sp, dp = struct.unpack("!HH", l4[:4])
+        if 67 not in (sp, dp):
+            continue
+        row = {"frame": len(rows) + 1,
+               "time": datetime.fromtimestamp(ts_us / 1e6, tz=timezone.utc).astimezone().replace(tzinfo=None),
+               "src_ip": socket.inet_ntoa(ip[12:16]), "dst_ip": socket.inet_ntoa(ip[16:20]),
+               "sport": sp, "dport": dp}
+        row.update(parse_dhcp_payload(l4[8:]))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+used_pyshark_provided = False
+if HAVE_PYSHARK and HAVE_TSHARK:
+    try:
+        # в Jupyter этот вызов нужно гонять через in_thread (цикл событий уже занят);
+        # при запуске скриптом прямой вызов работает надёжнее
+        df_provided = in_thread(dhcp_from_provided_pyshark, PROVIDED) if "ipykernel" in sys.modules \
+            else dhcp_from_provided_pyshark(PROVIDED)
+        used_pyshark_provided = df_provided is not None and len(df_provided) > 0
+    except Exception as e:
+        print("PyShark не сработал на pcapng, переходим на чистый Python:", repr(e)[:200])
+if not used_pyshark_provided:
+    df_provided = dhcp_from_provided_pure(PROVIDED)
+print("Предоставленный дамп — источник:", "PyShark" if used_pyshark_provided else "чистый Python (мини-парсер pcapng)",
+      "| пакетов:", len(df_provided))
+print(df_provided.to_string(index=False))
+df_provided.to_csv(os.path.join(OUT, "dhcp_events.csv"), index=False)
+
+# транзакции DORA по xid (client -> server)
+tr = df_provided.groupby("xid").agg(
+    messages=("message", lambda s: " -> ".join(s)), client_mac=("client_mac", "first"),
+    offered_ip=("yiaddr", lambda s: next((x for x in s if x and x != "0.0.0.0"), "")),
+    server_id=("server_id", lambda s: next((x for x in s if x), "")),
+    lease_s=("lease_s", lambda s: next((x for x in s if x != ""), "")),
+    t_first=("time", "min"), t_last=("time", "max")).reset_index()
+tr["response_ms"] = (pd.to_datetime(tr["t_last"]) - pd.to_datetime(tr["t_first"])).dt.total_seconds() * 1000
+print(tr.to_string(index=False))
+tr.to_csv(os.path.join(OUT, "dhcp_transactions.csv"), index=False)
+
+# визуализация предоставленного дампа: таймлайн событий DORA
+df_provided["time"] = pd.to_datetime(df_provided["time"])
+order = ["Discover", "Offer", "Request", "ACK"]
+fig, ax = plt.subplots(figsize=(10, 3.2))
+for i, m in enumerate(order):
+    t = df_provided[df_provided["message"] == m]["time"]
+    if len(t):
+        ax.scatter(t, [i] * len(t), s=90, marker="o" if m in ("Discover", "Request") else "s",
+                   label=m, zorder=3)
+for _, r in df_provided.iterrows():
+    ax.annotate(f'#{r["frame"]} {r["message"]}\n{r["src_ip"]} -> {r["dst_ip"]}',
+                (r["time"], order.index(r["message"])), textcoords="offset points",
+                xytext=(0, 12), ha="center", fontsize=7)
+ax.set_yticks(range(len(order)), order)
+ax.set_ylim(-0.5, len(order) - 0.2)
+ax.set_title("Предоставленный дамп: события DHCP (DORA)")
+ax.set_xlabel("Время")
+ax.legend(loc="lower right")
+fig.autofmt_xdate()
+fig.tight_layout()
+fig.savefig(os.path.join(OUT, "dhcp_timeline.png"), dpi=150)
+plt.show()
+
+provided_ips = sorted(set(df_provided["src_ip"]) | set(df_provided["dst_ip"]))
+provided_macs = sorted(set(df_provided["client_mac"]))
+provided = {
+    "file": os.path.join("data", "dhcp_provided.pcapng"),
+    "packets": int(len(df_provided)),
+    "pyshark_used": bool(used_pyshark_provided),
+    "events": df_provided.to_dict(orient="records"),
+    "transactions": tr.to_dict(orient="records"),
+    "unique_ips": provided_ips, "unique_macs": provided_macs,
+}
 def _csum(b):
     if len(b) % 2:
         b += b"\0"
@@ -320,7 +493,7 @@ def pcap_to_df_pure(path):
 used_pyshark = False
 if HAVE_PYSHARK and HAVE_TSHARK:
     try:
-        df = in_thread(pcap_to_df_pyshark, PCAP)
+        df = in_thread(pcap_to_df_pyshark, PCAP) if "ipykernel" in sys.modules else pcap_to_df_pyshark(PCAP)
         used_pyshark = df is not None and len(df) > 0
     except Exception as e:
         print("PyShark не сработал, переходим на чистый Python:", repr(e)[:200])
@@ -614,13 +787,16 @@ dns_minute.to_csv(os.path.join(OUT, "dns_timeline.csv"), index=False)
 
 report = {
     "source": {
-        "pcap": os.path.join("data", "training2.pcap"),
-        "packets": int(len(pk)),
-        "generator": "учебный генератор ноутбука курса (struct, TEST-NET, *.test)",
+        "provided_dump": provided,
+        "training_pcap": {
+            "pcap": os.path.join("data", "training2.pcap"),
+            "packets": int(len(pk)),
+            "generator": "учебный генератор ноутбука курса (struct, TEST-NET, *.test)",
+            "pyshark_used": bool(used_pyshark),
+        },
         "process_data": "демо-набор курса (аналог вывода Volatility pslist/netscan)",
-        "pyshark_used": bool(used_pyshark),
     },
-    "method": "pyshark/tshark + pandas; запасной путь — мини-парсер pcap на чистом Python",
+    "method": "pyshark/tshark + pandas; запасной путь — мини-парсер pcap/pcapng на чистом Python",
     "artifacts": {
         "processes_suspicious": suspicious_procs.to_dict(orient="records"),
         "connections_suspicious": susp_socks.to_dict(orient="records"),
@@ -629,14 +805,23 @@ report = {
     },
     "iocs_from_script": script_iocs,
     "conclusions": (
-        "Хост 10.0.0.15 регулярно (каждые ~3 секунды пачкой) слал DGA-подобные поддомены "
-        "на cdn-sync.test — похоже на C2/beaconing. По HTTP скачаны stage2.ps1 (обфусцированный "
-        "PowerShell) и module.dll (сигнатура MZ = PE). Из-под веб-сервера запущены sh/nc, "
-        "есть процесс из /tmp/.x (мнимое имя kworker) с внешним соединением на нестандартный "
-        "порт 8080 — цепочка веб-эксплуатация -> загрузка staged-полезной нагрузки -> C2."
+        "ПРЕДОСТАВЛЕННЫЙ ДАМП (dhcp_provided.pcapng): корректный полный обмен DORA — "
+        "Discover/Offer/Request/ACK, клиент MAC 00:0b:82:01:fc:42 получил адрес 192.168.0.10 "
+        "от сервера 192.168.0.1, аренда 3600 с, транзакции связаны по XID (0x3d1d, 0x3d1e), "
+        "отклики сервера ~0.3 мс. Аномалий нет. Примечание: клиент просил параметры mask/router/DNS/NTP "
+        "(param request list 1,3,6,42), но сервер DNS-сервер (опция 6) и маршрутизатор (опция 3) не выдал — "
+        "DNS-запросов в дампе нет, поэтому по этому дампу артефакт «DNS-запросы» пуст; "
+        "он показан на учебном pcap. "
+        "УЧЕБНЫЙ ДАМП (training2.pcap): хост 10.0.0.15 регулярно (пачкой каждые ~3 секунды) слал "
+        "DGA-подобные поддомены на cdn-sync.test — похоже на C2/beaconing. По HTTP скачаны "
+        "stage2.ps1 (обфусцированный PowerShell) и module.dll (сигнатура MZ). Из-под веб-сервера "
+        "запущены sh/nc, есть процесс из /tmp/.x (мнимое имя kworker) с внешним соединением на "
+        "нестандартный порт 8080 — цепочка веб-эксплуатация -> загрузка staged-полезной нагрузки -> C2."
     ),
     "recommendations": (
-        "Заблокировать домен cdn-sync.test и IP 203.0.113.50, 198.51.100.23; сохранить "
+        "Предоставленный дамп: ничего блокировать не требуется, обмен штатный; зафиксировать "
+        "соответствие MAC<->IP<->сервер как базу для будущих сравнений (DHCP fingerprinting). "
+        "Учебный дамп: заблокировать домен cdn-sync.test и IP 203.0.113.50, 198.51.100.23; сохранить "
         "извлечённые образцы с SHA-256 для песочницы; проверить веб-сервер apache2 на вектор "
         "эксплуатации; включить детальное логирование DNS для хоста 10.0.0.15."
     ),

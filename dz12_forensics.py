@@ -93,7 +93,7 @@ def read_pcapng(path):
     while off + 12 <= len(data):
         btype, blen = struct.unpack("<II", data[off:off + 8])
         if data[off:off + 4] == b"\x0a\x0d\x0d\x0a":  # SHB: проверка порядка байт
-            if data[off + 8:off + 12] != b"\x4d\x3c\xb2\xa1":
+            if data[off + 8:off + 12] != b"\x4d\x3c\x2b\x1a":
                 raise RuntimeError("pcapng с big-endian byte-order не поддерживается")
         elif btype == 6:  # Enhanced Packet Block
             _, ts_hi, ts_lo, cap_len, _ = struct.unpack("<IIIII", data[off + 8:off + 28])
@@ -125,8 +125,8 @@ def parse_dhcp_payload(payload):
         v = opts.get(code)
         return socket.inet_ntoa(v) if v and len(v) == 4 else ""
 
-    return {"message": DHCP_TYPES.get(opts.get(53, 0), str(opts.get(53, 0))), "xid": "0x" + xid,
-            "client_mac": chaddr, "yiaddr": socket.inet_ntoa(payload[32:36]),
+    return {"message": DHCP_TYPES.get(opts.get(53, b"\x00")[0], str(opts.get(53, b"\x00")[0])), "xid": "0x" + xid,
+            "client_mac": chaddr, "yiaddr": socket.inet_ntoa(payload[16:20]),
             "server_id": ipv4(54), "lease_s": int.from_bytes(opts.get(51, b"\x00"), "big") if 51 in opts else "",
             "requested_ip": ipv4(50), "mask": ipv4(1),
             "renewal_s": int.from_bytes(opts[58], "big") if 58 in opts else "",
